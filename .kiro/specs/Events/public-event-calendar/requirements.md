@@ -22,7 +22,7 @@ On publish: create/update event in Google Calendar. On archive/delete: remove fr
 
 ## REQ-6: Poster Analysis
 
-Upload poster image → Gemini AI extracts event metadata (name, date, location) → prefills event form. No poster generation. Primarily used for international events where the poster is the only information source.
+Upload poster image → OpenRouter AI extracts event metadata (name, date, location) → prefills event form. No poster generation. Primarily used for international events where the poster is the only information source. The OpenRouter API key is supplied per environment (GitHub Actions secret → CloudFormation parameter `OpenRouterApiKey` → Lambda env var); the model is restricted to an allow-list of free-tier ids (cost guard).
 
 ## REQ-7: Poster Management
 

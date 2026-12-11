@@ -173,6 +173,15 @@ Parameters:
     AllowedPattern: "^(sk-or-v1-.+)?$"
     ConstraintDescription: "Either empty (poster analysis unavailable) or a real OpenRouter key beginning 'sk-or-v1-'."
 
+  # OpenRouter model id for poster analysis. Config, not hardcoded (steering 36).
+  # Defaults to the free router; the handler enforces a FREE-MODEL ALLOW-LIST
+  # fail-closed, so a disallowed/costly value is refused at runtime rather than
+  # incurring spend (mirrors the myAdmin `MembersAiModel` cost guard).
+  OpenRouterModel:
+    Type: String
+    Description: "OpenRouter model id for poster analysis. Must be a free-tier id on the handler's allow-list (fail-closed cost guard)."
+    Default: "openrouter/free"
+
 Mappings:
   StageConfig:
     prod:
@@ -2987,6 +2996,7 @@ Resources:
       Environment:
         Variables:
           OPENROUTER_API_KEY: !Ref OpenRouterApiKey
+          OPENROUTER_MODEL: !Ref OpenRouterModel
           DATA_BUCKET: !Ref DataBucket
       Events:
         AnalyzePoster:
