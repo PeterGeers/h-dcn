@@ -1,13 +1,18 @@
 """
 H-DCN Poster Analysis Lambda Handler
 
-Accepts a poster image (base64 or S3 key) and calls the Gemini Vision API
-to extract event metadata: name, start_date, end_date, location, info.
+Accepts a poster image (base64 or S3 key) and calls the OpenRouter API
+(OpenAI-compatible chat completions) to extract event metadata:
+name, start_date, end_date, location, info.
 
 NO authentication required — public endpoint for event creation workflow.
 
-API key is fetched from SSM Parameter Store (/h-dcn/gemini-api-key) and
-cached in module scope for Lambda warm starts.
+The OpenRouter API key is supplied PER ENVIRONMENT as the Lambda environment
+variable ``OPENROUTER_API_KEY`` (a ``NoEcho`` CloudFormation parameter wired in
+``backend/template.yaml``; the real value comes from the GitHub Actions secret
+and is never committed). It is read fail-fast (no default) so a missing key
+fails loudly instead of silently degrading — mirroring the myAdmin deployment
+model.
 """
 
 import base64
@@ -49,40 +54,49 @@ class AnalysisResult(TypedDict):
 # Configuration
 # ---------------------------------------------------------------------------
 
-GEMINI_MODEL_URL: str = (
-    "https://generativelanguage.googleapis.com/v1beta/"
-    "models/gemini-2.5-flash:generateContent"
-)
+OPENROUTER_MODEL_URL: str = "https://openrouter.ai/api/v1/chat/completions"
 
-SSM_PARAMETER_NAME: str = os.environ.get(
-    'GEMINI_API_KEY_PARAMETER', '/h-dcn/gemini-api-key'
-)
+OPENROUTER_MODEL: str = "openrouter/free"
+
+# The env var carrying the OpenRouter API key. Read fail-fast, NO default — a
+# missing/blank key must fail loudly (no dangerous fallback).
+API_KEY_ENV_VAR: str = "OPENROUTER_API_KEY"
 
 DATA_BUCKET: str = os.environ.get('DATA_BUCKET', 'h-dcn-data-506221081911')
 
-# Module-level cache for API key (persists across warm starts)
+# Module-level cache for the API key (persists across warm starts)
 _cached_api_key: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# SSM Parameter Store
-# ---------------------------------------------------------------------------
-
-ssm_client = boto3.client('ssm')
 s3_client = boto3.client('s3')
 
 
-def _get_gemini_api_key() -> str:
-    """Fetch Gemini API key from SSM Parameter Store (cached for warm starts)."""
+# ---------------------------------------------------------------------------
+# Config helpers (fail-fast, no dangerous fallback)
+# ---------------------------------------------------------------------------
+
+def _get_openrouter_api_key() -> str:
+    """Return the OpenRouter API key from the environment (cached for warm starts).
+
+    The value is supplied per environment via the ``OpenRouterApiKey``
+    CloudFormation parameter (wired from the GitHub Actions secret) as the
+    ``OPENROUTER_API_KEY`` Lambda env var. No default is substituted — a
+    missing/blank key raises :class:`RuntimeError` so it fails loudly rather
+    than silently degrading.
+    """
     global _cached_api_key
     if _cached_api_key is not None:
         return _cached_api_key
 
-    response = ssm_client.get_parameter(
-        Name=SSM_PARAMETER_NAME,
-        WithDecryption=True,
-    )
-    _cached_api_key = response['Parameter']['Value']
+    value = os.environ.get(API_KEY_ENV_VAR)
+    if value is None or value.strip() == "":
+        raise RuntimeError(
+            f"Required config env var '{API_KEY_ENV_VAR}' is missing or blank. "
+            "There is no default fallback: the OpenRouter API key must be "
+            "supplied per environment (CloudFormation 'OpenRouterApiKey' "
+            "parameter — wired from the GitHub Actions secret)."
+        )
+    _cached_api_key = value.strip()
     return _cached_api_key
 
 
@@ -107,7 +121,7 @@ def _get_image_from_s3(s3_key: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini API
+# OpenRouter API
 # ---------------------------------------------------------------------------
 
 ANALYSIS_PROMPT: str = """Analyze this event poster image and extract the following information.
@@ -119,61 +133,71 @@ Return ONLY a valid JSON object with these fields:
 - "info": a comprehensive summary of ALL information found on the poster (description, organizer, price, schedule, activities, dress code, contact info, sponsors, special notes — include everything visible)
 
 If a field cannot be determined from the poster, use an empty string "".
-Do NOT include any markdown formatting, code fences, or extra text — only the JSON object."""
+Do NOT include any markdown formatting, code fences, or extra text — only the JSON object.
+"""
 
 
-def _call_gemini_api(base64_image: str, mime_type: str) -> AnalysisResult:
+def _call_openrouter_api(base64_image: str, mime_type: str) -> AnalysisResult:
     """
-    Call Gemini Vision API with the poster image and return structured analysis.
+    Call OpenRouter chat completions API with the poster image and return
+    structured analysis.
 
     Raises RuntimeError on API failure.
     """
-    api_key: str = _get_gemini_api_key()
+    api_key: str = _get_openrouter_api_key()
 
     payload: dict[str, Any] = {
-        "contents": [
+        "model": OPENROUTER_MODEL,
+        "messages": [
             {
-                "parts": [
-                    {"text": ANALYSIS_PROMPT},
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ANALYSIS_PROMPT},
                     {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": base64_image,
-                        }
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{base64_image}"
+                        },
                     },
-                ]
+                ],
             }
-        ]
+        ],
+        "temperature": 0.2,
     }
 
-    url: str = f"{GEMINI_MODEL_URL}?key={api_key}"
+    headers: dict[str, str] = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://h-dcn.nl",
+        "X-Title": "H-DCN Poster Analysis",
+    }
 
     try:
         response = requests.post(
-            url,
+            OPENROUTER_MODEL_URL,
             json=payload,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             timeout=30,
         )
     except requests.RequestException as e:
-        raise RuntimeError(f"Failed to connect to Gemini API: {str(e)}")
+        raise RuntimeError(f"Failed to connect to OpenRouter API: {str(e)}")
 
     if response.status_code != 200:
         raise RuntimeError(
-            f"Gemini API returned status {response.status_code}: "
+            f"OpenRouter API returned status {response.status_code}: "
             f"{response.text[:500]}"
         )
 
-    # Parse Gemini response
+    # Parse OpenRouter response
     try:
-        gemini_data: dict[str, Any] = response.json()
+        openrouter_data: dict[str, Any] = response.json()
         text_content: str = (
-            gemini_data["candidates"][0]["content"]["parts"][0]["text"]
+            openrouter_data["choices"][0]["message"]["content"]
         )
     except (KeyError, IndexError, json.JSONDecodeError) as e:
-        raise RuntimeError(f"Unexpected Gemini response format: {str(e)}")
+        raise RuntimeError(f"Unexpected OpenRouter response format: {str(e)}")
 
-    # Parse the JSON from Gemini's text response
+    # Parse the JSON from OpenRouter's text response
     try:
         # Strip any markdown code fences if present
         cleaned: str = text_content.strip()
@@ -186,7 +210,7 @@ def _call_gemini_api(base64_image: str, mime_type: str) -> AnalysisResult:
         result: dict[str, str] = json.loads(cleaned)
     except json.JSONDecodeError as e:
         raise RuntimeError(
-            f"Gemini returned invalid JSON: {str(e)}. Raw: {text_content[:200]}"
+            f"OpenRouter returned invalid JSON: {str(e)}. Raw: {text_content[:200]}"
         )
 
     # Normalize to expected fields
@@ -252,9 +276,9 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         if not image_data:
             return create_error_response(400, 'Image data is empty')
 
-        # Call Gemini API for analysis
+        # Call OpenRouter API for analysis
         try:
-            result: AnalysisResult = _call_gemini_api(image_data, mime_type)
+            result: AnalysisResult = _call_openrouter_api(image_data, mime_type)
         except RuntimeError as e:
             return create_error_response(502, f'Poster analysis failed: {str(e)}')
 

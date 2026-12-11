@@ -4,9 +4,10 @@ Unit Tests for analyze_poster Lambda Handler.
 Tests the poster analysis endpoint:
 - Returns 400 when body is missing
 - Returns 400 when neither image_data nor s3_key is provided
-- Returns 200 with extracted event data on successful Gemini response
-- Returns 502 when Gemini API fails
-- Returns 502 when Gemini returns invalid JSON
+- Returns 200 with extracted event data on successful OpenRouter response
+- Returns 502 when OpenRouter API fails
+- Returns 502 when OpenRouter returns invalid JSON
+- Returns 502 (fail-fast) when the OpenRouter API key is not configured
 - Handles S3 key input correctly
 - Handles OPTIONS preflight request
 """
@@ -24,11 +25,15 @@ import pytest
 # Environment setup (must be set before module import)
 # ---------------------------------------------------------------------------
 
+FAKE_API_KEY = 'fake-openrouter-api-key-12345'
+
 os.environ['AWS_DEFAULT_REGION'] = 'eu-west-1'
 os.environ['AWS_ACCESS_KEY_ID'] = 'testing'
 os.environ['AWS_SECRET_ACCESS_KEY'] = 'testing'
-os.environ['GEMINI_API_KEY_PARAMETER'] = '/h-dcn/gemini-api-key'
 os.environ['DATA_BUCKET'] = 'h-dcn-data-506221081911'
+# The API key is now supplied via the env var (NoEcho CFN parameter / GH secret),
+# not fetched from SSM at runtime.
+os.environ['OPENROUTER_API_KEY'] = FAKE_API_KEY
 
 # Path to the handler under test
 _handler_file = os.path.abspath(
@@ -51,39 +56,29 @@ def _load_handler():
 # Test data
 # ---------------------------------------------------------------------------
 
-FAKE_API_KEY = 'fake-gemini-api-key-12345'
-
 SAMPLE_IMAGE_BASE64 = base64.b64encode(b'\x89PNG\r\n\x1a\nfake-image-data').decode('utf-8')
 
-GEMINI_SUCCESS_RESPONSE = {
-    "candidates": [
+OPENROUTER_SUCCESS_RESPONSE = {
+    "choices": [
         {
-            "content": {
-                "parts": [
-                    {
-                        "text": json.dumps({
-                            "name": "Toerweekend 2027",
-                            "start_date": "2027-06-14",
-                            "end_date": "2027-06-15",
-                            "location": "Holysloot, Amsterdam",
-                            "info": "Annual touring weekend organized by H-DCN Noord"
-                        })
-                    }
-                ]
+            "message": {
+                "content": json.dumps({
+                    "name": "Toerweekend 2027",
+                    "start_date": "2027-06-14",
+                    "end_date": "2027-06-15",
+                    "location": "Holysloot, Amsterdam",
+                    "info": "Annual touring weekend organized by H-DCN Noord"
+                })
             }
         }
     ]
 }
 
-GEMINI_RESPONSE_WITH_CODE_FENCES = {
-    "candidates": [
+OPENROUTER_RESPONSE_WITH_CODE_FENCES = {
+    "choices": [
         {
-            "content": {
-                "parts": [
-                    {
-                        "text": '```json\n{"name": "ALV 2027", "start_date": "2027-03-15", "end_date": "2027-03-15", "location": "Utrecht", "info": "Algemene Ledenvergadering"}\n```'
-                    }
-                ]
+            "message": {
+                "content": '```json\n{"name": "ALV 2027", "start_date": "2027-03-15", "end_date": "2027-03-15", "location": "Utrecht", "info": "Algemene Ledenvergadering"}\n```'
             }
         }
     ]
@@ -107,31 +102,23 @@ def _make_event(body: dict | None = None, method: str = 'POST') -> dict:
 
 @pytest.fixture
 def handler():
-    """Load the handler with mocked SSM and requests."""
-    # Mock SSM client before loading the handler
-    mock_ssm = MagicMock()
-    mock_ssm.get_parameter.return_value = {
-        'Parameter': {'Value': FAKE_API_KEY}
-    }
-
+    """Load the handler with a mocked S3 client (API key read from the env var)."""
     mock_s3 = MagicMock()
 
     with patch('boto3.client') as mock_boto3_client:
         def client_factory(service_name: str, **kwargs):
-            if service_name == 'ssm':
-                return mock_ssm
-            elif service_name == 's3':
+            if service_name == 's3':
                 return mock_s3
             return MagicMock()
 
         mock_boto3_client.side_effect = client_factory
 
-        # Clear cached API key between tests
+        # Ensure the key is present and clear the cache between tests
+        os.environ['OPENROUTER_API_KEY'] = FAKE_API_KEY
         module = _load_handler()
         module._cached_api_key = None
 
-        yield module, mock_ssm, mock_s3
-
+        yield module, mock_s3
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -142,14 +129,14 @@ class TestAnalyzePoster:
 
     def test_options_request(self, handler):
         """CORS preflight returns 200."""
-        module, _, _ = handler
+        module, _ = handler
         event = _make_event(method='OPTIONS')
         response = module.lambda_handler(event, None)
         assert response['statusCode'] == 200
 
     def test_missing_body_returns_400(self, handler):
         """Returns 400 when request body is missing."""
-        module, _, _ = handler
+        module, _ = handler
         event = _make_event(body=None)
         event['body'] = None
         response = module.lambda_handler(event, None)
@@ -159,7 +146,7 @@ class TestAnalyzePoster:
 
     def test_invalid_json_body_returns_400(self, handler):
         """Returns 400 when body is not valid JSON."""
-        module, _, _ = handler
+        module, _ = handler
         event = _make_event()
         event['body'] = 'not-valid-json{'
         response = module.lambda_handler(event, None)
@@ -169,7 +156,7 @@ class TestAnalyzePoster:
 
     def test_missing_image_and_s3_key_returns_400(self, handler):
         """Returns 400 when neither image_data nor s3_key is provided."""
-        module, _, _ = handler
+        module, _ = handler
         event = _make_event(body={'mime_type': 'image/png'})
         response = module.lambda_handler(event, None)
         assert response['statusCode'] == 400
@@ -178,13 +165,13 @@ class TestAnalyzePoster:
 
     @patch('requests.post')
     def test_successful_analysis_with_base64(self, mock_post, handler):
-        """Returns extracted event data on successful Gemini response."""
-        module, _, _ = handler
+        """Returns extracted event data on successful OpenRouter response."""
+        module, _ = handler
 
-        # Mock successful Gemini response
+        # Mock successful OpenRouter response
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = GEMINI_SUCCESS_RESPONSE
+        mock_response.json.return_value = OPENROUTER_SUCCESS_RESPONSE
         mock_post.return_value = mock_response
 
         event = _make_event(body={
@@ -201,14 +188,19 @@ class TestAnalyzePoster:
         assert body['location'] == 'Holysloot, Amsterdam'
         assert body['info'] == 'Annual touring weekend organized by H-DCN Noord'
 
+        # The request must carry the env-var API key as a Bearer token
+        call_kwargs = mock_post.call_args
+        headers = call_kwargs.kwargs.get('headers') or call_kwargs[1].get('headers')
+        assert headers['Authorization'] == f'Bearer {FAKE_API_KEY}'
+
     @patch('requests.post')
-    def test_handles_code_fences_in_gemini_response(self, mock_post, handler):
-        """Strips markdown code fences from Gemini's response."""
-        module, _, _ = handler
+    def test_handles_code_fences_in_openrouter_response(self, mock_post, handler):
+        """Strips markdown code fences from the model's response."""
+        module, _ = handler
 
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = GEMINI_RESPONSE_WITH_CODE_FENCES
+        mock_response.json.return_value = OPENROUTER_RESPONSE_WITH_CODE_FENCES
         mock_post.return_value = mock_response
 
         event = _make_event(body={
@@ -224,9 +216,9 @@ class TestAnalyzePoster:
         assert body['location'] == 'Utrecht'
 
     @patch('requests.post')
-    def test_gemini_api_failure_returns_502(self, mock_post, handler):
-        """Returns 502 when Gemini API returns non-200 status."""
-        module, _, _ = handler
+    def test_openrouter_api_failure_returns_502(self, mock_post, handler):
+        """Returns 502 when OpenRouter API returns non-200 status."""
+        module, _ = handler
 
         mock_response = MagicMock()
         mock_response.status_code = 500
@@ -243,9 +235,9 @@ class TestAnalyzePoster:
         assert 'poster analysis failed' in body['error'].lower()
 
     @patch('requests.post')
-    def test_gemini_connection_error_returns_502(self, mock_post, handler):
-        """Returns 502 when connection to Gemini API fails."""
-        module, _, _ = handler
+    def test_openrouter_connection_error_returns_502(self, mock_post, handler):
+        """Returns 502 when connection to OpenRouter API fails."""
+        module, _ = handler
         import requests as req_lib
         mock_post.side_effect = req_lib.ConnectionError("Connection refused")
 
@@ -259,17 +251,17 @@ class TestAnalyzePoster:
         assert 'failed' in body['error'].lower()
 
     @patch('requests.post')
-    def test_gemini_invalid_json_response_returns_502(self, mock_post, handler):
-        """Returns 502 when Gemini returns unparseable text."""
-        module, _, _ = handler
+    def test_openrouter_invalid_json_response_returns_502(self, mock_post, handler):
+        """Returns 502 when OpenRouter returns unparseable text."""
+        module, _ = handler
 
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "candidates": [
+            "choices": [
                 {
-                    "content": {
-                        "parts": [{"text": "This is not valid JSON at all"}]
+                    "message": {
+                        "content": "This is not valid JSON at all"
                     }
                 }
             ]
@@ -286,9 +278,30 @@ class TestAnalyzePoster:
         assert 'invalid json' in body['error'].lower()
 
     @patch('requests.post')
+    def test_missing_api_key_returns_502(self, mock_post, handler):
+        """Returns 502 (fail-fast) when OPENROUTER_API_KEY is not configured."""
+        module, _ = handler
+
+        # Simulate a deploy with no OpenRouter key wired (empty CFN param)
+        os.environ.pop('OPENROUTER_API_KEY', None)
+        module._cached_api_key = None
+
+        event = _make_event(body={
+            'image_data': SAMPLE_IMAGE_BASE64,
+            'mime_type': 'image/png',
+        })
+        response = module.lambda_handler(event, None)
+        assert response['statusCode'] == 502
+        body = json.loads(response['body'])
+        assert 'poster analysis failed' in body['error'].lower()
+
+        # Fail-fast: the network must never be called without a key
+        mock_post.assert_not_called()
+
+    @patch('requests.post')
     def test_s3_key_input(self, mock_post, handler):
         """Fetches image from S3 when s3_key is provided."""
-        module, _, mock_s3 = handler
+        module, mock_s3 = handler
 
         # Mock S3 get_object response
         fake_image_bytes = b'\x89PNG\r\n\x1a\nfake-s3-image'
@@ -297,10 +310,10 @@ class TestAnalyzePoster:
             'ContentType': 'image/png',
         }
 
-        # Mock successful Gemini response
+        # Mock successful OpenRouter response
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = GEMINI_SUCCESS_RESPONSE
+        mock_response.json.return_value = OPENROUTER_SUCCESS_RESPONSE
         mock_post.return_value = mock_response
 
         event = _make_event(body={
@@ -320,7 +333,7 @@ class TestAnalyzePoster:
 
     def test_s3_key_not_found_returns_400(self, handler):
         """Returns 400 when S3 key does not exist."""
-        module, _, mock_s3 = handler
+        module, mock_s3 = handler
 
         mock_s3.get_object.side_effect = Exception("NoSuchKey: The specified key does not exist")
 
@@ -335,11 +348,11 @@ class TestAnalyzePoster:
     @patch('requests.post')
     def test_default_mime_type_is_jpeg(self, mock_post, handler):
         """Uses image/jpeg as default mime type when not specified."""
-        module, _, _ = handler
+        module, _ = handler
 
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = GEMINI_SUCCESS_RESPONSE
+        mock_response.json.return_value = OPENROUTER_SUCCESS_RESPONSE
         mock_post.return_value = mock_response
 
         event = _make_event(body={
@@ -349,33 +362,29 @@ class TestAnalyzePoster:
         response = module.lambda_handler(event, None)
         assert response['statusCode'] == 200
 
-        # Verify the call to Gemini used image/jpeg
+        # Verify the call to OpenRouter used image/jpeg
         call_kwargs = mock_post.call_args
         payload = call_kwargs.kwargs.get('json') or call_kwargs[1].get('json')
-        inline_data = payload['contents'][0]['parts'][1]['inline_data']
-        assert inline_data['mime_type'] == 'image/jpeg'
+        image_url = payload['messages'][0]['content'][1]['image_url']['url']
+        assert image_url.startswith('data:image/jpeg;base64,')
 
     @patch('requests.post')
     def test_missing_fields_default_to_empty_string(self, mock_post, handler):
-        """Missing fields in Gemini response default to empty string."""
-        module, _, _ = handler
+        """Missing fields in OpenRouter response default to empty string."""
+        module, _ = handler
 
-        # Gemini returns partial data
+        # OpenRouter returns partial data
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "candidates": [
+            "choices": [
                 {
-                    "content": {
-                        "parts": [
-                            {
-                                "text": json.dumps({
-                                    "name": "Some Event",
-                                    "start_date": "2027-09-01",
-                                    # end_date, location, info missing
-                                })
-                            }
-                        ]
+                    "message": {
+                        "content": json.dumps({
+                            "name": "Some Event",
+                            "start_date": "2027-09-01",
+                            # end_date, location, info missing
+                        })
                     }
                 }
             ]
