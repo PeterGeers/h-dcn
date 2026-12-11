@@ -13,6 +13,10 @@ variable ``OPENROUTER_API_KEY`` (a ``NoEcho`` CloudFormation parameter wired in
 and is never committed). It is read fail-fast (no default) so a missing key
 fails loudly instead of silently degrading — mirroring the myAdmin deployment
 model.
+
+The model is configurable via ``OPENROUTER_MODEL`` but enforced fail-closed
+against a free-model allow-list (:data:`FREE_MODEL_ALLOW_LIST`), so a costly
+model can never be selected by accident.
 """
 
 import base64
@@ -56,7 +60,26 @@ class AnalysisResult(TypedDict):
 
 OPENROUTER_MODEL_URL: str = "https://openrouter.ai/api/v1/chat/completions"
 
-OPENROUTER_MODEL: str = "openrouter/free"
+# Free-model allow-list (fail-closed cost guard, mirrors myAdmin's `ai_improve`
+# adapter). Only zero-price OpenRouter ids are permitted; any other model is
+# REFUSED before a network call, so a costly model can never be selected by
+# accident. This is an ALLOW-list (not a deny-list) precisely so it fails CLOSED —
+# a new costly id nobody listed would slip through a deny-list.
+FREE_MODEL_ALLOW_LIST: frozenset[str] = frozenset(
+    {
+        # OpenRouter free router — picks a free model automatically.
+        "openrouter/free",
+        # Add explicit zero-price (`:free`) ids here ONLY when verified present on
+        # OpenRouter (/api/v1/models). The set only ever holds free-tier ids.
+    }
+)
+
+#: The model used when OPENROUTER_MODEL is unset — the free router (zero price).
+DEFAULT_OPENROUTER_MODEL: str = "openrouter/free"
+
+#: Config env var naming the model (config-selects-strategy): the model is config,
+#: never hardcoded at the call site.
+MODEL_ENV_VAR: str = "OPENROUTER_MODEL"
 
 # The env var carrying the OpenRouter API key. Read fail-fast, NO default — a
 # missing/blank key must fail loudly (no dangerous fallback).
@@ -98,6 +121,24 @@ def _get_openrouter_api_key() -> str:
         )
     _cached_api_key = value.strip()
     return _cached_api_key
+
+
+def _resolve_model() -> str:
+    """Resolve the configured OpenRouter model, enforcing the free-model allow-list.
+
+    The model is config (``OPENROUTER_MODEL``), defaulting to the free router
+    (:data:`DEFAULT_OPENROUTER_MODEL`). A model not on
+    :data:`FREE_MODEL_ALLOW_LIST` raises :class:`RuntimeError` — fail-closed,
+    BEFORE any network call — so a costly model can never be selected by accident.
+    """
+    model = (os.environ.get(MODEL_ENV_VAR) or DEFAULT_OPENROUTER_MODEL).strip()
+    if model not in FREE_MODEL_ALLOW_LIST:
+        raise RuntimeError(
+            f"Model '{model}' is not on the free-model allow-list and is REFUSED "
+            f"(fail-closed cost guard). Allowed: {sorted(FREE_MODEL_ALLOW_LIST)}. "
+            f"Set {MODEL_ENV_VAR} to a free-tier id to enable poster analysis."
+        )
+    return model
 
 
 # ---------------------------------------------------------------------------
@@ -142,12 +183,20 @@ def _call_openrouter_api(base64_image: str, mime_type: str) -> AnalysisResult:
     Call OpenRouter chat completions API with the poster image and return
     structured analysis.
 
-    Raises RuntimeError on API failure.
+    Order matters for the cost guard: the model is validated (fail-closed) BEFORE
+    the key is read and the request is sent.
+
+    Raises RuntimeError on API failure or a disallowed/costly model.
     """
+    # 1. Fail-closed model check FIRST — a disallowed/costly model is refused
+    #    before the secret is read or any network call is made.
+    model: str = _resolve_model()
+
+    # 2. Only now read the secret (fail-fast).
     api_key: str = _get_openrouter_api_key()
 
     payload: dict[str, Any] = {
-        "model": OPENROUTER_MODEL,
+        "model": model,
         "messages": [
             {
                 "role": "user",

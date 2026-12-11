@@ -113,8 +113,10 @@ def handler():
 
         mock_boto3_client.side_effect = client_factory
 
-        # Ensure the key is present and clear the cache between tests
+        # Ensure the key is present, reset the model to the default, and clear the
+        # key cache between tests
         os.environ['OPENROUTER_API_KEY'] = FAKE_API_KEY
+        os.environ.pop('OPENROUTER_MODEL', None)
         module = _load_handler()
         module._cached_api_key = None
 
@@ -188,10 +190,13 @@ class TestAnalyzePoster:
         assert body['location'] == 'Holysloot, Amsterdam'
         assert body['info'] == 'Annual touring weekend organized by H-DCN Noord'
 
-        # The request must carry the env-var API key as a Bearer token
+        # The request must carry the env-var API key as a Bearer token, and the
+        # default (free) model
         call_kwargs = mock_post.call_args
         headers = call_kwargs.kwargs.get('headers') or call_kwargs[1].get('headers')
+        payload = call_kwargs.kwargs.get('json') or call_kwargs[1].get('json')
         assert headers['Authorization'] == f'Bearer {FAKE_API_KEY}'
+        assert payload['model'] == 'openrouter/free'
 
     @patch('requests.post')
     def test_handles_code_fences_in_openrouter_response(self, mock_post, handler):
@@ -297,6 +302,46 @@ class TestAnalyzePoster:
 
         # Fail-fast: the network must never be called without a key
         mock_post.assert_not_called()
+
+    @patch('requests.post')
+    def test_disallowed_model_returns_502(self, mock_post, handler):
+        """Returns 502 (fail-closed) when OPENROUTER_MODEL is not on the allow-list."""
+        module, _ = handler
+        os.environ['OPENROUTER_MODEL'] = 'openai/gpt-4o'  # costly — not on the allow-list
+
+        event = _make_event(body={
+            'image_data': SAMPLE_IMAGE_BASE64,
+            'mime_type': 'image/png',
+        })
+        response = module.lambda_handler(event, None)
+        assert response['statusCode'] == 502
+        body = json.loads(response['body'])
+        assert 'allow-list' in body['error'].lower()
+
+        # Fail-closed: the network must never be called for a disallowed model
+        mock_post.assert_not_called()
+
+    @patch('requests.post')
+    def test_configured_free_model_is_used(self, mock_post, handler):
+        """A configured free-tier model on the allow-list is passed through."""
+        module, _ = handler
+        os.environ['OPENROUTER_MODEL'] = 'openrouter/free'
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = OPENROUTER_SUCCESS_RESPONSE
+        mock_post.return_value = mock_response
+
+        event = _make_event(body={
+            'image_data': SAMPLE_IMAGE_BASE64,
+            'mime_type': 'image/png',
+        })
+        response = module.lambda_handler(event, None)
+        assert response['statusCode'] == 200
+
+        call_kwargs = mock_post.call_args
+        payload = call_kwargs.kwargs.get('json') or call_kwargs[1].get('json')
+        assert payload['model'] == 'openrouter/free'
 
     @patch('requests.post')
     def test_s3_key_input(self, mock_post, handler):

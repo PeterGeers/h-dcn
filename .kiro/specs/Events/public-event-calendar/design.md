@@ -218,17 +218,18 @@ Upload poster → AI analyzes → extracts event metadata → prefills form.
 ### Flow
 
 1. User uploads poster image
-2. Gemini AI (vision/multimodal) extracts: name, date, location, extra info
+2. OpenRouter AI (vision/multimodal) extracts: name, date, location, extra info
 3. Extracted data prefills the event creation form
 4. User verifies/corrects and saves
 5. Poster is stored as `poster_url` on the event
 
 ### Backend
 
-- `backend/handler/analyze_poster/app.py` — Lambda calling Gemini API
+- `backend/handler/analyze_poster/app.py` — Lambda calling the OpenRouter API
 - Input: poster image (base64 or S3 key)
 - Output: structured JSON with event metadata
-- API key: SSM Parameter Store (never in frontend)
+- API key: Lambda env var `OPENROUTER_API_KEY`, wired from the `NoEcho` CloudFormation parameter `OpenRouterApiKey` (sourced from the GitHub Actions secret; never in the frontend). Read fail-fast, no SSM.
+- Model: Lambda env var `OPENROUTER_MODEL` (default `openrouter/free`), enforced fail-closed against a free-model allow-list
 
 ### Frontend
 
@@ -238,7 +239,7 @@ Upload poster → AI analyzes → extracts event metadata → prefills form.
 
 ### Source code
 
-The existing code in `h-dcn-poster-generator/` contains image generation logic that is NOT used. Only the Gemini API integration pattern is reused for the analysis function.
+The existing code in `h-dcn-poster-generator/` contains image generation logic that is NOT used. Only the vision/LLM integration pattern is reused for the analysis function (poster analysis now calls **OpenRouter**, not Gemini).
 
 ---
 
@@ -386,7 +387,7 @@ To add to `frontend/src/config/eventFields/fields/metadataFields.ts`:
 - `.googleCredentials.json` for Google Calendar API
 - Google Calendar API enabled in GCP project
 - S3 `event-posters/` prefix with public read policy
-- Gemini API key in SSM Parameter Store
+- OpenRouter API key: GitHub Actions secret `OPENROUTER_API_KEY` → CloudFormation parameter `OpenRouterApiKey` (NoEcho) → Lambda env var (no SSM Parameter Store)
 - Stan export format documented (TBD)
 
 ---
@@ -401,7 +402,7 @@ To add to `frontend/src/config/eventFields/fields/metadataFields.ts`:
 
 **Phase 2 — Poster Analysis**
 
-4. `analyze_poster` Lambda (Gemini vision proxy)
+4. `analyze_poster` Lambda (OpenRouter vision proxy)
 5. `PosterAnalyzer` component in event create/edit form
 6. Poster upload → S3 → `poster_url`
 

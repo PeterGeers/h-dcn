@@ -57,14 +57,15 @@ Wave 6: Social media + museum + external integration — depends on wave 4/5
 
 - [x] 4. Backend: `analyze_poster` Lambda
   - Create: `backend/handler/analyze_poster/app.py`
-  - No auth required (or admin-only — TBD based on who uses it)
+  - No auth required (public event-creation workflow)
   - Accept: POST with base64 image data or S3 key
-  - Call Gemini API (vision/multimodal) with analysis prompt
+  - Call the OpenRouter API (vision/multimodal) with analysis prompt
   - Return: `{ "name", "start_date", "end_date", "location", "info" }` as JSON
-  - API key from SSM Parameter Store (`/h-dcn/gemini-api-key`)
-  - Error handling: return 502 on Gemini failure with meaningful message
-  - Add to SAM template: function definition, API Gateway route, IAM for SSM read
-  - Test: `backend/tests/unit/test_analyze_poster.py` (mock Gemini response)
+  - API key from the `NoEcho` CFN parameter `OpenRouterApiKey` → Lambda env var `OPENROUTER_API_KEY` (sourced from the GitHub Actions secret `OPENROUTER_API_KEY`); read fail-fast, no SSM
+  - Model: `OPENROUTER_MODEL` env var (default `openrouter/free`), enforced fail-closed against a free-model allow-list (cost guard)
+  - Error handling: return 502 on OpenRouter failure with meaningful message
+  - Add to SAM template: function definition, API Gateway route (no IAM SSM read needed)
+  - Test: `backend/tests/unit/test_analyze_poster.py` (mock OpenRouter response)
 
 - [x] 5. Frontend: PosterAnalyzer component
   - Create: `frontend/src/modules/events/components/PosterAnalyzer.tsx`
@@ -179,5 +180,5 @@ Wave 6: Social media + museum + external integration — depends on wave 4/5
 - Existing `get_event_public` handler works for single event by slug — needs extension for list
 - `upload_image` handler already exists — verify it handles `event-posters/` prefix
 - Existing auth layer (`shared.auth_utils`) not needed for public endpoints
-- The `h-dcn-poster-generator/` code contains Gemini API patterns reusable for analysis
+- The `h-dcn-poster-generator/` code contains vision/LLM integration patterns reusable for analysis (poster analysis now uses OpenRouter)
 - Stan format is TBD — task 9 starts with flexible CSV reader, can be refined later
