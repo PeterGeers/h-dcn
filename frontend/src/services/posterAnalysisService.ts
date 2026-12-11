@@ -2,7 +2,7 @@
  * Poster Analysis Service
  *
  * Uploads an event poster image to the analyze-poster endpoint.
- * The backend uses Gemini AI (vision/multimodal) to extract event metadata
+ * The backend uses OpenRouter AI (vision-capable chat completions) to extract event metadata
  * (name, dates, location, info) from the poster image.
  *
  * No authentication required for this endpoint.

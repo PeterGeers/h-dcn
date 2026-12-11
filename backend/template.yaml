@@ -159,6 +159,20 @@ Parameters:
     Description: "HMAC secret for signing event session tokens (verify-password flow)"
     Default: "h-dcn-event-session-default-secret"
 
+  # OpenRouter AI (poster analysis) — secret, supplied PER ENVIRONMENT at deploy
+  # time from the GitHub Actions secret (never committed / never in samconfig).
+  # NoEcho keeps it out of CloudFormation console/CLI output. Mirrors the myAdmin
+  # `OpenRouterApiKey` parameter (future-system consistency) and h-dcn's existing
+  # NoEcho secret params (JwtSecretBase/GoogleClientSecret). Empty default lets a
+  # bare deploy succeed with the feature fail-closed (handler reads fail-fast).
+  OpenRouterApiKey:
+    Type: String
+    NoEcho: true
+    Description: "OpenRouter API key for poster analysis (analyze_poster endpoint)"
+    Default: ""
+    AllowedPattern: "^(sk-or-v1-.+)?$"
+    ConstraintDescription: "Either empty (poster analysis unavailable) or a real OpenRouter key beginning 'sk-or-v1-'."
+
 Mappings:
   StageConfig:
     prod:
@@ -2972,7 +2986,7 @@ Resources:
       Role: !GetAtt AnalyzePosterRole.Arn
       Environment:
         Variables:
-          GEMINI_API_KEY_PARAMETER: /h-dcn/gemini-api-key
+          OPENROUTER_API_KEY: !Ref OpenRouterApiKey
           DATA_BUCKET: !Ref DataBucket
       Events:
         AnalyzePoster:
@@ -2982,7 +2996,10 @@ Resources:
             Path: /analyze-poster
             Method: post
 
-  # IAM Role for Poster Analysis (SSM read + S3 read + CloudWatch Logs)
+  # IAM Role for Poster Analysis (S3 read + CloudWatch Logs)
+  # No SSM grant: the OpenRouter API key is injected as a Lambda env var via the
+  # `OpenRouterApiKey` CloudFormation parameter (myAdmin-style), not read from
+  # SSM at runtime.
   AnalyzePosterRole:
     Type: AWS::IAM::Role
     Properties:
@@ -2996,15 +3013,6 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: SSMReadGeminiKey
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action:
-                  - ssm:GetParameter
-                Resource:
-                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/h-dcn/gemini-api-key"
         - PolicyName: S3ReadPosters
           PolicyDocument:
             Version: "2012-10-17"

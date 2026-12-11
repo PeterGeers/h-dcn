@@ -72,6 +72,11 @@ jobs:
 
       - name: SAM Deploy
         working-directory: backend
+        # OpenRouter key (poster analysis): passed from the repo secret via env —
+        # never stored in samconfig, never interpolated into the command string.
+        # An unset secret leaves the template's empty default (feature fail-closed).
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           STAGE="${{ inputs.stage || 'prod' }}"
           STACK="${{ inputs.stack_name }}"
@@ -109,7 +114,8 @@ jobs:
                 StockMovementsTableName=StockMovements-Test \
                 DataBucket=h-dcn-data-test-506221081911 \
                 ExistingUserPoolId=eu-west-1_fcUkvwjH5 \
-                ExistingUserPoolClientId=6jhvk853b0lfg9q1m861qs0cug
+                ExistingUserPoolClientId=6jhvk853b0lfg9q1m861qs0cug \
+                OpenRouterApiKey="$OPENROUTER_API_KEY"
           else
             sam deploy \
               --stack-name "$STACK" \
@@ -134,5 +140,6 @@ jobs:
                 ParametersTable=Parameters \
                 DataBucket=h-dcn-data-506221081911 \
                 ExistingUserPoolId=eu-west-1_fcUkvwjH5 \
-                ExistingUserPoolClientId=6jhvk853b0lfg9q1m861qs0cug
+                ExistingUserPoolClientId=6jhvk853b0lfg9q1m861qs0cug \
+                OpenRouterApiKey="$OPENROUTER_API_KEY"
           fi
